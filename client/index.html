@@ -1265,7 +1265,7 @@ function renderResults(){
     list.appendChild(hdr);
   }
 
-  trips.forEach(function(t,idx){renderTripCard(t,idx,list);});
+  trips.forEach(function(t){renderTripCard(t,list);});
 
   // Attribution, required whenever a supplemental-source result is shown.
   // Transitous's terms specifically require a visible LINK (not just text) to
@@ -1301,12 +1301,12 @@ function renderResults(){
     hdr2.textContent='Return — '+document.getElementById('date2-input').value;
     list.appendChild(hdr2);
 
-    retFiltered.forEach(function(t,idx){renderTripCard(t,idx+1000,list);});
+    retFiltered.forEach(function(t){renderTripCard(t,list);});
   }
   rh();
 }
 
-function renderTripCard(t,idx,list){
+function renderTripCard(t,list){
     var card=document.createElement('div');card.className='trip-card';
     var depT=fmtTime(t.depTime);
     var arrT=fmtTime(t.arrTime);
@@ -1357,9 +1357,10 @@ function renderTripCard(t,idx,list){
             (isSupplemental?'<div class="trip-price-sub">no fare data</div>':'<div class="trip-price-sub">per person</div>')+
           '</div>'+
           (t.seats&&t.seats<=5?'<div style="font-size:10.5px;color:var(--danger);font-weight:600;">'+t.seats+' seats left</div>':'') +
-          '<button class="btn-book" data-idx="'+idx+'" onclick="handleBook(this)">'+(t.isBookable?'Book':'Save')+'</button>'+
+          '<button class="btn-book">'+(t.isBookable?'Book':'Save')+'</button>'+
         '</div>'+
       '</div>';
+    card.querySelector('.btn-book').onclick=function(){showBookOptions(this,t);};
 
     var expandRow=document.createElement('div');expandRow.className='expand-row';
     var hasExpandRow=false;
@@ -1483,14 +1484,7 @@ function renderPasses(passes){
 }
 
 
-function handleBook(btn){
-  var idx=parseInt(btn.dataset.idx);
-  var trip=getFiltered()[idx];
-  if(!trip)return;
-  // Show two options: save to transports or open booking URL
-  showBookOptions(btn, trip);
-}
-
+// Show two options: save to transports or open booking URL
 function showBookOptions(btn, trip){
   // Remove any existing popover
   var existing=document.getElementById('book-popover');
@@ -1558,14 +1552,15 @@ async function saveTransport(btn, trip){
 async function openBookingUrl(trip){
   var fromSlug=document.getElementById('from-slug').value;
   var toSlug=document.getElementById('to-slug').value;
+  if(returnTrips.includes(trip)){var s=fromSlug;fromSlug=toSlug;toSlug=s;}
   var qs='/book-url?tripKey='+encodeURIComponent(trip.tripKey||'')+'&godate='+encodeURIComponent(trip.depTime||'')+
     '&godate2='+encodeURIComponent((trip.addToCartParams&&trip.addToCartParams.godate2)||'')+
-    '&fromSlug='+encodeURIComponent(fromSlug)+'&toSlug='+encodeURIComponent(toSlug);
+    '&fromSlug='+encodeURIComponent(fromSlug)+'&toSlug='+encodeURIComponent(toSlug)+'&people='+pax;
   try{
     var data=await invoke(qs,'GET');
     if(data.url)trek.openExternal(data.url);
   }catch(_e){
-    var url='https://traveling.com/en/travel/'+fromSlug+'/'+toSlug;
+    var url='https://traveling.com/en/travel/'+fromSlug+'/'+toSlug+'?date='+encodeURIComponent((trip.depTime||'').slice(0,10))+'&people='+pax+'&adults='+pax;
     trek.openExternal(url);
   }
 }

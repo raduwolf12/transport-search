@@ -1279,12 +1279,15 @@ module.exports = definePlugin({
       path: '/book-url',
       auth: true,
       async handler(req, ctx) {
-        const { tripKey, godate, godate2, fromSlug, toSlug } = req.query
+        const { tripKey, godate, godate2, fromSlug, toSlug, people } = req.query
         if (!tripKey) return safeJson(200, { error: 'tripKey required' })
         // Construct the booking URL for traveling.com
         const base = `https://traveling.com/en/travel/${fromSlug||''}/${toSlug||''}`
         const params = new URLSearchParams({ trip_key: tripKey, godate: godate || '' })
         if (godate2) params.set('godate2', godate2)
+        // The route page ignores godate; without these it opens on its own default date and traveller count.
+        if (godate) params.set('date', godate.slice(0, 10))
+        if (people) { params.set('people', people); params.set('adults', people) }
         return safeJson(200, { url: `${base}?${params.toString()}` })
       },
     },
