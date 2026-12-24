@@ -21,8 +21,7 @@ When Traveling.com's coverage for a route is thin (a same-country domestic hop),
 | `db:write:reservations` | Saves a chosen trip/flight as a reservation on the trip when you click "Save". |
 | `rates:read` | Reads TREK's currency rates to show prices in a consistent display currency. |
 | `http:outbound:traveling.com` | Primary search/booking provider — flights, buses, trains, transfers, ferries, vans, taxis. |
-| `http:outbound:recheck10.12go.com` | Re-verifies live availability/price for Traveling.com (12Go-network) results before booking. |
-| `http:outbound:recheck11.12go.com` | Same live re-check, alternate Traveling.com backend host. |
+| `http:outbound:i.12go.co` | Loads the operator logos shown on Traveling.com results. |
 | `http:outbound:api.resrobot.se` | Optional Trafiklab (ResRobot) domestic transit search for routes within Sweden. |
 | `http:outbound:www.rejseplanen.dk` | Optional Rejseplanen domestic transit search for routes within Denmark. |
 | `http:outbound:transit.land` | Optional Transitland worldwide domestic transit fallback. |
