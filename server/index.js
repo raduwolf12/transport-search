@@ -36,12 +36,13 @@ async function fetchJson(url, _ctx) {
 
 // ── Operator logo proxy ──────────────────────────────────────────────────────
 // The sandboxed iframe's CSP only allows img-src 'self' data: blob: — a raw
-// https://traveling.com/... <img src> is blocked. Fetch each distinct logo
-// once server-side (network access is fine there — http:outbound:traveling.com
+// https://i.12go.co/... <img src> is blocked. Fetch each distinct logo
+// once server-side (network access is fine there — http:outbound:i.12go.co
 // is granted) and inline it as a data: URI, which the CSP always allows.
 // In-process cache, capped, so repeat operators (same airline across many
 // results/searches) cost one fetch for the life of the plugin process.
 const LOGO_CACHE_MAX = 300
+const LOGO_MAX_BYTES = 100 * 1024 // some originals are ~700 KB, far too much for a small icon
 const logoCache = new Map() // path -> data: URI | null (null = fetch failed, don't retry endlessly)
 
 async function fetchLogoDataUri(path) {
@@ -49,11 +50,11 @@ async function fetchLogoDataUri(path) {
   if (logoCache.has(path)) return logoCache.get(path)
   let result = null
   try {
-    const res = await fetch(`https://traveling.com/images/${path}`, { headers: HEADERS })
+    const res = await fetch(`https://i.12go.co/${path}`, { signal: AbortSignal.timeout(5000) })
     if (res.ok) {
       const buf = Buffer.from(await res.arrayBuffer())
       const contentType = res.headers.get('content-type') || 'image/png'
-      result = `data:${contentType};base64,${buf.toString('base64')}`
+      if (buf.length <= LOGO_MAX_BYTES) result = `data:${contentType};base64,${buf.toString('base64')}`
     }
   } catch (_e) { /* leave result null, e.g. a broken/expired logo path */ }
   if (logoCache.size >= LOGO_CACHE_MAX) logoCache.delete(logoCache.keys().next().value)
@@ -61,25 +62,12 @@ async function fetchLogoDataUri(path) {
   return result
 }
 
-// Walks a normalized trips array and replaces each operators[].logo /
-// logoPath (currently raw https URLs built by normalizeTrip) with an inlined
-// data: URI, deduplicating fetches by logo path.
-async function inlineTripLogos(trips) {
-  const paths = new Set()
-  for (const t of trips) {
-    if (!t) continue
-    for (const o of t.operators || []) { if (o._logoPath) paths.add(o._logoPath) }
-  }
-  const entries = await Promise.all([...paths].map(async p => [p, await fetchLogoDataUri(p)]))
-  const map = new Map(entries)
-  for (const t of trips) {
-    if (!t) continue
-    for (const o of t.operators || []) {
-      if (o._logoPath) { o.logo = map.get(o._logoPath) || null; delete o._logoPath }
-    }
-    if (t.logoPath) { t.logoPath = map.get(t.logoPath) || null }
-  }
-  return trips
+// path -> data: URI for every distinct operator logo in `trips`. Sent once per
+// response, beside the trips: inlined per trip, 444 results came to 164 MB.
+async function collectLogos(trips) {
+  const paths = [...new Set(trips.flatMap(t => t.operators.map(o => o.logo)).filter(Boolean))]
+  const entries = await Promise.all(paths.map(async p => [p, await fetchLogoDataUri(p)]))
+  return Object.fromEntries(entries.filter(([, uri]) => uri))
 }
 
 // ── Trip-currency conversion (rates:read) ────────────────────────────────────
@@ -143,6 +131,13 @@ async function convertTripsPricesToCurrency(trips, tripCurrency, ctx) {
     t.price.display = `${r.currency} ${Number(r.amount).toFixed(0)}`
   }
   return trips
+}
+
+// Everything a raw upstream trips array needs before it reaches the client.
+async function prepareTrips(rawTrips, tripCurrency, ctx) {
+  const trips = rawTrips.filter(Boolean).map(normalizeTrip)
+  const logos = await collectLogos(trips)
+  return { trips: await convertTripsPricesToCurrency(trips, tripCurrency, ctx), logos }
 }
 
 // Same idea for rail passes — each class option's minPrice is
@@ -315,7 +310,6 @@ function normalizeHafasTrip(trip, i, provider) {
     layovers,
     isMultiSegment: segments.length > 1,
     addToCartParams: null,
-    logoPath: null,
     source: provider.source,
   }
 }
@@ -437,7 +431,6 @@ function normalizeTransitousItinerary(itin, i, countryCode, tz) {
     layovers,
     isMultiSegment: segments.length > 1,
     addToCartParams: null,
-    logoPath: null,
     source: 'transitous',
   }
 }
@@ -591,7 +584,6 @@ function normalizeTransitlandTrip(itin, i, countryCode) {
     layovers,
     isMultiSegment: segments.length > 1,
     addToCartParams: null,
-    logoPath: null,
     source: 'transitland',
   }
 }
@@ -736,7 +728,6 @@ function normalizeGoogleRoute(route, i, countryCode) {
     layovers,
     isMultiSegment: segments.length > 1,
     addToCartParams: null,
-    logoPath: null,
     source: 'google_routes',
   }
 }
@@ -890,12 +881,11 @@ module.exports = definePlugin({
           const trips = data.trips || []
           const recheck = data.recheck || []
           const token = data.token || null
-          const normalized = await inlineTripLogos(trips.map(normalizeTrip))
           const tripCurrency = await getTripCurrency(ctx, tripId)
-          if (tripCurrency) await convertTripsPricesToCurrency(normalized, tripCurrency, ctx)
+          const prepared = await prepareTrips(trips, tripCurrency, ctx)
 
           return safeJson(200, {
-            trips: normalized,
+            ...prepared,
             recheck: recheck.length > 0,
             recheckUrls: recheck,
             token,
@@ -1015,6 +1005,7 @@ module.exports = definePlugin({
         const tripId = Number(req.body?.tripId)
         const trip = req.body?.trip
         if (!tripId || !trip) return safeJson(200, { error: 'tripId and trip required' })
+        const people = trip.perVehicle ? 1 : Math.max(1, Number(req.body.people) || 1)
         const result = await tryAttempt(async () => {
           const typeMap = { Flight: 'flight', Bus: 'bus', Train: 'train', Transfer: 'car', Ferry: 'ferry' }
           const type = typeMap[trip.mode] || 'transport_other'
@@ -1054,7 +1045,7 @@ module.exports = definePlugin({
             lines.push(`Refundable: ${trip.isRefundable ? 'Yes' : 'No'}`)
             const dur = formatDuration(trip.durationMin)
             if (dur) lines.push(`Duration: ${dur}`)
-            if (trip.price?.display) lines.push(`Price: ${trip.price.display}`)
+            if (trip.price?.display) lines.push(`Price: ${trip.price.display}${trip.perVehicle ? ' per vehicle' : ` per person × ${people}`}`)
             const ratedOps = (trip.operators || []).filter(o => o.rating).map(o => `${o.name} (${o.rating}/5)`)
             if (ratedOps.length) lines.push(`Operator rating: ${ratedOps.join(', ')}`)
             if (trip.features?.length) lines.push(`Notes: ${trip.features.map(f => f.text).join('; ')}`)
@@ -1158,17 +1149,15 @@ module.exports = definePlugin({
 
           // create_budget_entry has no currency of its own — it's stored verbatim in
           // the trip's base currency. Convert the fare (often USD/JPY/etc from the
-          // search API) into that currency first, so Costs doesn't show e.g. a JPY
-          // amount mislabeled as EUR.
+          // search API) into that currency first, and add no cost at all when that isn't
+          // possible, so Costs never shows e.g. a JPY amount mislabeled as EUR.
           async function toTripCurrency(amount, fromCurrency) {
             if (!amount || !fromCurrency) return { amount, currency: fromCurrency, note: null }
             const tripCurrency = await getTripCurrency(ctx, tripId)
             const r = await convertToTripCurrency(ctx, amount, fromCurrency, tripCurrency)
             if (!tripCurrency || !r.converted) {
-              const note = tripCurrency && tripCurrency.toUpperCase() !== fromCurrency.toUpperCase()
-                ? `Could not convert ${fromCurrency} to ${tripCurrency} — recorded as ${fromCurrency} ${amount}, verify manually`
-                : null
-              return { amount: r.amount, currency: r.currency, note }
+              if (tripCurrency && tripCurrency.toUpperCase() === fromCurrency.toUpperCase()) return { amount, currency: tripCurrency, note: null }
+              return { amount: null, currency: null, note: `Could not convert ${fromCurrency} ${amount} to the trip currency — not added to Costs, add it manually` }
             }
             return { amount: r.amount, currency: r.currency, note: `Converted from ${fromCurrency} ${amount} at ~${r.rate.toFixed(4)} ${fromCurrency}/${tripCurrency}` }
           }
@@ -1181,8 +1170,9 @@ module.exports = definePlugin({
           if (Object.keys(metadata).length) payload.metadata = metadata
           // Auto-create the linked expense from the fare, in the right Costs bucket.
           if (trip.price?.value) {
-            const conv = await toTripCurrency(trip.price.value, trip.price.currency)
-            payload.create_budget_entry = { total_price: conv.amount, category: type === 'flight' ? 'flights' : 'transport' }
+            const total = Math.round(trip.price.value * people * 100) / 100
+            const conv = await toTripCurrency(total, trip.price.currency)
+            if (conv.amount) payload.create_budget_entry = { total_price: conv.amount, category: type === 'flight' ? 'flights' : 'transport' }
             payload.notes = conv.note ? `${buildNotes(trip)}\n${conv.note}` : buildNotes(trip)
           } else {
             payload.notes = buildNotes(trip)
@@ -1201,21 +1191,26 @@ module.exports = definePlugin({
       path: '/recheck',
       auth: true,
       async handler(req, ctx) {
-        const urls = req.body?.urls || []
+        const urls = (req.body?.urls || []).slice(0, 40)
+        const token = req.body?.token || ''
         if (!urls.length) return safeJson(200, { trips: [] })
 
+        // The recheck URLs answer 400 when called directly. traveling.com's own
+        // endpoint runs them, given the URL and the search's token as headers, and
+        // each call waits for its operator — so once per URL is enough.
         const allTrips = []
-        // Poll up to 3 recheck URLs concurrently
-        const promises = urls.slice(0, 3).map(async (url) => {
+        await Promise.all(urls.map(async (url, i) => {
           try {
-            // recheck URLs are on recheck10.12go.com / recheck11.12go.com
-            const data = await fetchJson(url, ctx)
-            const trips = data.trips || data.results || []
-            trips.forEach(t => allTrips.push(normalizeTrip(t)))
-          } catch (_e) { /* recheck failures are non-fatal */ }
-        })
-        await Promise.all(promises)
-        return safeJson(200, { trips: allTrips })
+            const res = await fetch(`https://traveling.com/api/nuxt/en/tripsV2/recheck?index=${i}`, {
+              headers: { ...HEADERS, recheckURL: url, token },
+              signal: AbortSignal.timeout(20000), // the host ends the whole route at 30 s
+            })
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            allTrips.push(...((await res.json()).trips || []))
+          } catch (e) { ctx.log.info(`recheck ${i} failed: ${e.message}`) } // non-fatal
+        }))
+        const tripCurrency = await getTripCurrency(ctx, req.body?.tripId)
+        return safeJson(200, await prepareTrips(allTrips, tripCurrency, ctx))
       },
     },
 
@@ -1279,12 +1274,15 @@ module.exports = definePlugin({
       path: '/book-url',
       auth: true,
       async handler(req, ctx) {
-        const { tripKey, godate, godate2, fromSlug, toSlug } = req.query
+        const { tripKey, godate, godate2, fromSlug, toSlug, people } = req.query
         if (!tripKey) return safeJson(200, { error: 'tripKey required' })
         // Construct the booking URL for traveling.com
         const base = `https://traveling.com/en/travel/${fromSlug||''}/${toSlug||''}`
         const params = new URLSearchParams({ trip_key: tripKey, godate: godate || '' })
         if (godate2) params.set('godate2', godate2)
+        // The route page ignores godate; without these it opens on its own default date and traveller count.
+        if (godate) params.set('date', godate.slice(0, 10))
+        if (people) { params.set('people', people); params.set('adults', people) }
         return safeJson(200, { url: `${base}?${params.toString()}` })
       },
     },
@@ -1315,8 +1313,7 @@ function normalizeTrip(t) {
     operators: (t.operators || []).map(o => ({
       id: o.id,
       name: o.name,
-      logo: null,
-      _logoPath: o.logo?.path || null,
+      logo: o.logo?.path || null, // key into the response's `logos`
       rating: o.rating,
     })),
     price: {
@@ -1326,6 +1323,7 @@ function normalizeTrip(t) {
     },
     class: opt.class?.name || null,
     seats: opt.available_seats || null,
+    perVehicle: !!opt.is_multi_pax, // private car/van: one price for the whole vehicle
     isRefundable: opt.is_generally_refundable || false,
     features: Object.values(opt.features || {}).map(f => ({
       key: f.key, text: f.text, type: f.type, variant: f.variant,
@@ -1343,7 +1341,6 @@ function normalizeTrip(t) {
     layovers: waits.map(w => ({ durationMin: w.duration, description: w.description })),
     isMultiSegment: segments.length > 1,
     addToCartParams: opt.add_to_cart_params || null,
-    logoPath: (t.operators || [])[0]?.logo?.path || null,
   }
 }
 

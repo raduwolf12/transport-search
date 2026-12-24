@@ -1,7 +1,7 @@
 {
   "id": "transport-search",
   "name": "Transport Search",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "apiVersion": 1,
   "type": "trip-page",
   "trek": ">=4.2.0 <6.0.0",
@@ -14,8 +14,7 @@
     "db:own",
     "db:read:trips",
     "http:outbound:traveling.com",
-    "http:outbound:recheck10.12go.com",
-    "http:outbound:recheck11.12go.com",
+    "http:outbound:i.12go.co",
     "http:outbound:api.resrobot.se",
     "http:outbound:www.rejseplanen.dk",
     "http:outbound:transit.land",
@@ -26,8 +25,7 @@
   ],
   "egress": [
     "traveling.com",
-    "recheck10.12go.com",
-    "recheck11.12go.com",
+    "i.12go.co",
     "api.resrobot.se",
     "www.rejseplanen.dk",
     "transit.land",

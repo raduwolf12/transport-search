@@ -884,8 +884,9 @@ var returnTrips=[];
 var currentFilter='all';
 var currentSort='price';
 var fromPlace=null,toPlace=null;
-var recheckUrls=[];
-var recheckTimer=null;
+var logos={}; // operator logo path -> data: URI, filled by /search and /recheck
+var rechecking=false; // slower operators of the current search are still answering
+var lastSearch=null; // the searched route + pax; the form may have been edited since
 
 // ── Advanced search: explicit per-source selection ──────────────────────────
 // Off by default — behavior stays exactly as today (Traveling.com + the
@@ -1000,6 +1001,9 @@ function initPlaceInput(prefix){
 
   input.addEventListener('input',function(){
     var q=this.value;
+    // Edited text no longer matches the picked place — require a new pick.
+    idField.value=slugField.value=countrySlugField.value='';
+    if(prefix==='from')fromPlace=null;else toPlace=null;
     if(placeTimers[prefix])clearTimeout(placeTimers[prefix]);
     if(q.length<2){dd.classList.remove('open');return;}
     placeTimers[prefix]=setTimeout(async function(){
@@ -1078,8 +1082,9 @@ async function doSearch(){
   if(date2&&date2<date){setStatus('Return date must be on or after the departure date.',true);return;}
 
   // Clear previous
-  allTrips=[];returnTrips=[];recheckUrls=[];
-  if(recheckTimer)clearInterval(recheckTimer);
+  allTrips=[];returnTrips=[];rechecking=false;
+  var search=lastSearch={fromSlug:document.getElementById('from-slug').value,toSlug:document.getElementById('to-slug').value,pax:pax};
+  document.getElementById('loading-bar').style.display='none';
   document.getElementById('results-list').innerHTML='';
   document.getElementById('filter-row').style.display='none';
   document.getElementById('passes-section').style.display='none';
@@ -1113,20 +1118,26 @@ async function doSearch(){
 
       if(outData.error){setStatus('Error: '+outData.error,true);document.getElementById('loading-bar').style.display='none';document.getElementById('search-btn').disabled=false;return;}
 
+      Object.assign(logos,outData.logos,inData&&inData.logos);
       allTrips=outData.trips||[];
-      recheckUrls=outData.recheckUrls||[];
       if(inData&&!inData.error)returnTrips=inData.trips||[];
 
-      if(recheckUrls.length){
-        document.getElementById('recheck-note').style.display='block';
-        recheckTimer=setTimeout(function(){pollRecheck(recheckUrls,1);},2000);
-      } else {
+      var polls=[];
+      if((outData.recheckUrls||[]).length)polls.push(recheck(outData,allTrips));
+      if(inData&&(inData.recheckUrls||[]).length)polls.push(recheck(inData,returnTrips));
+      rechecking=polls.length>0;
+      if(rechecking)document.getElementById('recheck-note').style.display='block';
+      Promise.all(polls).then(function(){
+        if(search!==lastSearch)return;
+        rechecking=false;
         document.getElementById('loading-bar').style.display='none';
-      }
+        document.getElementById('recheck-note').style.display='none';
+        renderResults();
+      });
 
       // Rail passes concurrently
       invoke('/passes?fromId='+encodeURIComponent(fromId)+'&toId='+encodeURIComponent(toId)+'&tripId='+encodeURIComponent(currentTripId||''),'GET')
-        .then(function(pd){if(pd.passes&&pd.passes.length)renderPasses(pd.passes);})
+        .then(function(pd){if(search===lastSearch&&pd.passes&&pd.passes.length)renderPasses(pd.passes);})
         .catch(function(){});
     }catch(e){
       setStatus('Search failed: '+e.message,true);
@@ -1182,34 +1193,18 @@ function fetchTransitSupplement(fromP,toP,d,targetArr,forceProvider){
   }).catch(function(){});
 }
 
-// The upstream search API answers some operators immediately and returns
-// recheck URLs for the slower ones (still crunching results server-side).
-// Keep polling those URLs until they stop returning anything new, or until
-// RECHECK_MAX_ATTEMPTS is hit — a single check often lands before the slow
-// operators have finished, which used to silently drop their results.
-var RECHECK_MAX_ATTEMPTS=5;
-var RECHECK_INTERVAL_MS=2000;
-async function pollRecheck(urls,attempt){
-  var gotNew=false;
+// The upstream search API answers some operators immediately (often none, for a
+// route/date nobody searched recently) and returns recheck URLs for the rest.
+async function recheck(result,targetArr){
   try{
-    var data=await invoke('/recheck','POST',{urls:urls});
-    var newTrips=data.trips||[];
-    if(newTrips.length){
-      newTrips.forEach(function(t){
-        if(!allTrips.find(function(x){return x.id===t.id;})){allTrips.push(t);gotNew=true;}
-      });
-      if(gotNew)renderResults();
-    }
+    var data=await invoke('/recheck','POST',{urls:result.recheckUrls,token:result.token,tripId:currentTripId});
+    Object.assign(logos,data.logos);
+    if(targetArr!==allTrips&&targetArr!==returnTrips)return; // a newer search replaced it
+    (data.trips||[]).forEach(function(t){
+      if(!targetArr.find(function(x){return x.id===t.id;}))targetArr.push(t);
+    });
+    renderResults();
   }catch(_e){}
-
-  if(attempt<RECHECK_MAX_ATTEMPTS){
-    recheckTimer=setTimeout(function(){pollRecheck(urls,attempt+1);},RECHECK_INTERVAL_MS);
-    return;
-  }
-
-  document.getElementById('loading-bar').style.display='none';
-  document.getElementById('recheck-note').style.display='none';
-  rh();
 }
 
 // ── Filters & sort ────────────────────────────────────────────────────────────
@@ -1228,12 +1223,13 @@ function setSort(btn){
   renderResults();
 }
 
-function getFiltered(){
-  var trips=allTrips.slice();
-  if(currentFilter!=='all')trips=trips.filter(function(t){return t.mode===currentFilter;});
+function getFiltered(source){
+  var trips=source.slice();
+  // Mixed trips have a combined mode such as "Bus+Van".
+  if(currentFilter!=='all')trips=trips.filter(function(t){return t.mode.split('+').includes(currentFilter);});
   trips.sort(function(a,b){
-    if(currentSort==='price')return (a.price.value||9999)-(b.price.value||9999);
-    if(currentSort==='duration')return (a.durationMin||9999)-(b.durationMin||9999);
+    if(currentSort==='price')return (a.price.value||Number.MAX_VALUE)-(b.price.value||Number.MAX_VALUE);
+    if(currentSort==='duration')return (a.durationMin||Number.MAX_VALUE)-(b.durationMin||Number.MAX_VALUE);
     if(currentSort==='dep')return (a.depTime||'').localeCompare(b.depTime||'');
     return 0;
   });
@@ -1242,30 +1238,34 @@ function getFiltered(){
 
 // ── Render ─────────────────────────────────────────────────────────────────────
 function renderResults(){
-  var trips=getFiltered();
+  var trips=getFiltered(allTrips);
+  var hasReturn=tripType==='return'&&returnTrips.length>0;
+  var retTrips=hasReturn?getFiltered(returnTrips):[];
   var list=document.getElementById('results-list');
   list.innerHTML='';
 
-  if(allTrips.length){
+  if(allTrips.length||hasReturn){
     document.getElementById('filter-row').style.display='block';
   }
-  document.getElementById('results-count').textContent=trips.length+' result'+(trips.length===1?'':'s')+(returnTrips.length?' · '+returnTrips.length+' return':'');
+  document.getElementById('results-count').textContent=trips.length+' result'+(trips.length===1?'':'s')+(hasReturn?' · '+retTrips.length+' return':'');
 
   if(!trips.length){
-    setStatus(allTrips.length?'No results match the current filter.':'No results found for this route and date.');
-    rh();return;
+    var which=retTrips.length?'outbound results':'results';
+    setStatus(allTrips.length||(hasReturn&&!retTrips.length)?'No '+which+' match the current filter.':rechecking?'Still checking slower operators…':'No '+which+' found for this route and date.');
+    if(!retTrips.length){rh();return;}
+  } else {
+    document.getElementById('status').style.display='none';
   }
-  document.getElementById('status').style.display='none';
 
   // Outbound section header (only if return trip mode)
-  if(tripType==='return'&&returnTrips.length){
+  if(hasReturn&&trips.length){
     var hdr=document.createElement('div');
     hdr.style.cssText='font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-faint);padding:4px 0 8px;';
     hdr.textContent='Outbound — '+document.getElementById('date-input').value;
     list.appendChild(hdr);
   }
 
-  trips.forEach(function(t,idx){renderTripCard(t,idx,list);});
+  trips.forEach(function(t){renderTripCard(t,list);});
 
   // Attribution, required whenever a supplemental-source result is shown.
   // Transitous's terms specifically require a visible LINK (not just text) to
@@ -1287,32 +1287,24 @@ function renderResults(){
   }
 
   // Return section
-  if(tripType==='return'&&returnTrips.length){
-    var retFiltered=returnTrips.slice();
-    if(currentFilter!=='all')retFiltered=retFiltered.filter(function(t){return t.mode===currentFilter;});
-    retFiltered.sort(function(a,b){
-      if(currentSort==='price')return (a.price.value||9999)-(b.price.value||9999);
-      if(currentSort==='duration')return (a.durationMin||9999)-(b.durationMin||9999);
-      return (a.depTime||'').localeCompare(b.depTime||'');
-    });
-
+  if(retTrips.length){
     var hdr2=document.createElement('div');
     hdr2.style.cssText='font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-faint);padding:20px 0 8px;';
     hdr2.textContent='Return — '+document.getElementById('date2-input').value;
     list.appendChild(hdr2);
 
-    retFiltered.forEach(function(t,idx){renderTripCard(t,idx+1000,list);});
+    retTrips.forEach(function(t){renderTripCard(t,list);});
   }
   rh();
 }
 
-function renderTripCard(t,idx,list){
+function renderTripCard(t,list){
     var card=document.createElement('div');card.className='trip-card';
     var depT=fmtTime(t.depTime);
     var arrT=fmtTime(t.arrTime);
     var dur=fmtDur(t.durationMin);
     var opNames=(t.operators||[]).map(function(o){return o.name;}).join(' + ');
-    var firstLogo=(t.operators||[])[0]?.logo;
+    var firstLogo=logos[(t.operators||[])[0]?.logo];
     var flightNos=(t.segments||[]).map(function(s){return s.flightNo;}).filter(Boolean);
     var flightNoText=flightNos.length?flightNos.join(' · '):'';
 
@@ -1354,12 +1346,13 @@ function renderTripCard(t,idx,list){
         '<div class="trip-right">'+
           '<div>'+
             '<div class="trip-price">'+(t.price.display||(isSupplemental?'':'—'))+'</div>'+
-            (isSupplemental?'<div class="trip-price-sub">no fare data</div>':'<div class="trip-price-sub">per person</div>')+
+            (isSupplemental?'<div class="trip-price-sub">no fare data</div>':'<div class="trip-price-sub">per '+(t.perVehicle?'vehicle':'person')+'</div>')+
           '</div>'+
           (t.seats&&t.seats<=5?'<div style="font-size:10.5px;color:var(--danger);font-weight:600;">'+t.seats+' seats left</div>':'') +
-          '<button class="btn-book" data-idx="'+idx+'" onclick="handleBook(this)">'+(t.isBookable?'Book':'Save')+'</button>'+
+          '<button class="btn-book">'+(t.isBookable?'Book':'Save')+'</button>'+
         '</div>'+
       '</div>';
+    card.querySelector('.btn-book').onclick=function(){showBookOptions(this,t);};
 
     var expandRow=document.createElement('div');expandRow.className='expand-row';
     var hasExpandRow=false;
@@ -1405,7 +1398,7 @@ function renderTripCard(t,idx,list){
         if(open&&!dLoaded&&!dLoading){
           dLoading=true;
           dDiv.innerHTML='<div class="details-loading">Loading details…</div>';
-          var qs='/trip-info?tripKey='+encodeURIComponent(t.tripKey)+'&depTime='+encodeURIComponent(t.depTime||'')+'&seats='+encodeURIComponent(pax)+'&tripId='+encodeURIComponent(currentTripId||'');
+          var qs='/trip-info?tripKey='+encodeURIComponent(t.tripKey)+'&depTime='+encodeURIComponent(t.depTime||'')+'&seats='+lastSearch.pax+'&tripId='+encodeURIComponent(currentTripId||'');
           invoke(qs,'GET').then(function(info){
             dLoading=false;
             if(info&&!info.error){dLoaded=true;renderTripDetails(dDiv,info);}
@@ -1483,14 +1476,7 @@ function renderPasses(passes){
 }
 
 
-function handleBook(btn){
-  var idx=parseInt(btn.dataset.idx);
-  var trip=getFiltered()[idx];
-  if(!trip)return;
-  // Show two options: save to transports or open booking URL
-  showBookOptions(btn, trip);
-}
-
+// Show two options: save to transports or open booking URL
 function showBookOptions(btn, trip){
   // Remove any existing popover
   var existing=document.getElementById('book-popover');
@@ -1541,7 +1527,7 @@ async function saveTransport(btn, trip){
   var bookBtn=btn.closest && btn.closest('.trip-card')?.querySelector('.btn-book');
   if(bookBtn){bookBtn.textContent='Saving…';bookBtn.disabled=true;}
   try{
-    var data=await invoke('/save-transport','POST',{tripId:currentTripId,trip:trip});
+    var data=await invoke('/save-transport','POST',{tripId:currentTripId,trip:trip,people:lastSearch.pax});
     if(data.ok){
       if(bookBtn){bookBtn.textContent='✓ Saved';bookBtn.style.background='var(--success)';}
     } else {
@@ -1556,16 +1542,16 @@ async function saveTransport(btn, trip){
 }
 
 async function openBookingUrl(trip){
-  var fromSlug=document.getElementById('from-slug').value;
-  var toSlug=document.getElementById('to-slug').value;
+  var fromSlug=lastSearch.fromSlug,toSlug=lastSearch.toSlug,people=lastSearch.pax;
+  if(returnTrips.includes(trip)){var s=fromSlug;fromSlug=toSlug;toSlug=s;}
   var qs='/book-url?tripKey='+encodeURIComponent(trip.tripKey||'')+'&godate='+encodeURIComponent(trip.depTime||'')+
     '&godate2='+encodeURIComponent((trip.addToCartParams&&trip.addToCartParams.godate2)||'')+
-    '&fromSlug='+encodeURIComponent(fromSlug)+'&toSlug='+encodeURIComponent(toSlug);
+    '&fromSlug='+encodeURIComponent(fromSlug)+'&toSlug='+encodeURIComponent(toSlug)+'&people='+people;
   try{
     var data=await invoke(qs,'GET');
     if(data.url)trek.openExternal(data.url);
   }catch(_e){
-    var url='https://traveling.com/en/travel/'+fromSlug+'/'+toSlug;
+    var url='https://traveling.com/en/travel/'+fromSlug+'/'+toSlug+'?date='+encodeURIComponent((trip.depTime||'').slice(0,10))+'&people='+people+'&adults='+people;
     trek.openExternal(url);
   }
 }
